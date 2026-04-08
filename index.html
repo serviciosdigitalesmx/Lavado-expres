@@ -1,0 +1,426 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  onSnapshot 
+} from 'firebase/firestore';
+import { 
+  Car, Droplets, Sparkles, ShieldCheck, MessageCircle, Clock, MapPin, 
+  ChevronRight, Wind, Calendar as CalendarIcon, CheckCircle2, Navigation, 
+  Gift, Tag, Star, Award, Zap, LogIn, Phone, TicketPercent, 
+  Loader2, History, CalendarDays, MapPinned,
+  CarFront, Truck
+} from 'lucide-react';
+
+// ============================================================================
+// 1. CONFIGURACIÓN TÉCNICA
+// ============================================================================
+
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'jesus-lavado-express';
+
+// URL de Google Apps Script (Pega tu URL aquí después de implementar)
+const SCRIPT_URL = ""; 
+
+const MAX_BOOKING_DAYS = 14;
+const TIME_BUFFER_HOURS = 2; 
+const FREE_WASH_EVERY = 10;
+const REFERRAL_DISCOUNT = 0.15;
+const REFERRER_BONUS = 0.20;
+
+const COLONIAS = [
+  "Fernando Milpa", "Jardines de Monterrey", "Balcones del Norte", 
+  "Metroplex", "Cosmópolis", "Valle de Santa María", "Cumbres Elite", 
+  "Otra (Consultar)"
+];
+
+const SERVICES = [
+  { 
+    id: 'basico', 
+    name: 'Lavado Sencillo', 
+    icon: Droplets, 
+    prices: { sedan: 150, suv: 200 }, 
+    desc: 'Lavado exterior y aspirado ligero.'
+  },
+  { 
+    id: 'intermedio', 
+    name: 'Lavado Profundo', 
+    icon: Sparkles, 
+    prices: { sedan: 300, suv: 400 }, 
+    desc: 'Descontaminación ferrosa y cera líquida.'
+  },
+  { 
+    id: 'interiores', 
+    name: 'Limpieza de Interiores', 
+    icon: Wind, 
+    prices: { sedan: 1000, suv: 1300 }, 
+    desc: 'Succión profunda y vaporizado de asientos.'
+  },
+  { 
+    id: 'full', 
+    name: 'Paquete Completo', 
+    icon: ShieldCheck, 
+    prices: { sedan: 1200, suv: 1500 }, 
+    desc: 'Interior completo + Exterior detallado.'
+  }
+];
+
+const HORARIOS = ["09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00"];
+
+// ============================================================================
+// 2. COMPONENTES DE INTERFAZ (UI)
+// ============================================================================
+
+const Button = ({ children, variant = 'primary', isLoading, disabled, onClick, className = '', icon: Icon }) => {
+  const variants = {
+    primary: 'bg-amber-600 hover:bg-amber-700 text-white shadow-lg shadow-amber-600/20',
+    secondary: 'bg-white/5 hover:bg-white/10 text-white border border-white/10',
+    outline: 'border border-amber-600/50 text-amber-600 hover:bg-amber-600/10'
+  };
+  return (
+    <button
+      className={`relative flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-bold text-xs uppercase tracking-widest transition-all duration-300 disabled:opacity-50 ${variants[variant]} ${className}`}
+      disabled={disabled || isLoading}
+      onClick={onClick}
+    >
+      {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : Icon && <Icon className="w-4 h-4" />}
+      {children}
+    </button>
+  );
+};
+
+const Card = ({ children, className = '', gradient = false }) => (
+  <div className={`bg-[#140e0b] rounded-2xl border border-white/5 shadow-xl transition-all duration-300 hover:border-amber-600/20 ${gradient ? 'bg-gradient-to-br from-[#1a120e] to-[#0f0a08]' : ''} ${className}`}>
+    {children}
+  </div>
+);
+
+// ============================================================================
+// 3. COMPONENTE PRINCIPAL
+// ============================================================================
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [userPhone, setUserPhone] = useState(() => localStorage.getItem('wash_phone') || "");
+  const [isLoggedIn, setIsLoggedIn] = useState(!!localStorage.getItem('wash_phone'));
+  
+  const [stamps, setStamps] = useState(0);
+  const [hasReferralBono, setHasReferralBono] = useState(false);
+  const [appointments, setAppointments] = useState([]);
+  
+  const [selectedVehicle, setSelectedVehicle] = useState('sedan');
+  const [selectedService, setSelectedService] = useState(SERVICES[0]);
+  const [selectedColonia, setSelectedColonia] = useState(COLONIAS[0]);
+  const [direccion, setDireccion] = useState("");
+  const [referralCode, setReferralCode] = useState("");
+  const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
+  const [selectedTime, setSelectedTime] = useState("");
+  
+  const [activeTab, setActiveTab] = useState('book');
+  const [isBooking, setIsBooking] = useState(false);
+  const [bookingSuccess, setBookingSuccess] = useState(false);
+  const [gpsCoords, setGpsCoords] = useState(null);
+  const [gpsLoading, setGpsLoading] = useState(false);
+
+  useEffect(() => {
+    signInAnonymously(auth).catch(console.error);
+    return onAuthStateChanged(auth, setUser);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = collection(db, 'artifacts', appId, 'public', 'data', 'appointments');
+    return onSnapshot(q, (snap) => {
+      setAppointments(snap.docs.map(doc => doc.data()));
+    });
+  }, [user]);
+
+  useEffect(() => {
+    if (isLoggedIn && SCRIPT_URL) {
+      fetch(`${SCRIPT_URL}?phone=${userPhone}`)
+        .then(res => res.json())
+        .then(data => {
+          setStamps(data.stamps || 0);
+          setHasReferralBono(data.hasReferralBono || false);
+        })
+        .catch(err => console.error("Error sync:", err));
+    }
+  }, [isLoggedIn, userPhone]);
+
+  const priceCalc = useMemo(() => {
+    const base = selectedService.prices[selectedVehicle];
+    let discount = 0;
+    let promo = "Ninguna";
+
+    if ((stamps + 1) % FREE_WASH_EVERY === 0) {
+      discount = base;
+      promo = `¡GRATIS! (#${FREE_WASH_EVERY} lavada)`;
+    } else if (hasReferralBono) {
+      discount = base * REFERRER_BONUS;
+      promo = "Bono por referir (20%)";
+    } else if (referralCode.length === 10) {
+      discount = base * REFERRAL_DISCOUNT;
+      promo = "Descuento referido (15%)";
+    }
+
+    return { base, discount, total: base - discount, promo };
+  }, [selectedService, selectedVehicle, stamps, hasReferralBono, referralCode]);
+
+  const checkAvailability = (time) => {
+    const isOccupied = appointments.some(a => a.date === selectedDate && a.time === time);
+    if (isOccupied) return "occupied";
+    
+    if (selectedDate === new Date().toISOString().split('T')[0]) {
+      const [h] = time.split(':').map(Number);
+      if (h <= new Date().getHours() + TIME_BUFFER_HOURS) return "buffer";
+    }
+    return null;
+  };
+
+  const isNearby = (time) => appointments.some(a => a.date === selectedDate && a.colonia === selectedColonia);
+
+  const handleLogin = (e) => {
+    e.preventDefault();
+    if (userPhone.length === 10) {
+      localStorage.setItem('wash_phone', userPhone);
+      setIsLoggedIn(true);
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('wash_phone');
+    setIsLoggedIn(false);
+    setUserPhone("");
+  };
+
+  const getLocation = () => {
+    setGpsLoading(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => { setGpsCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude }); setGpsLoading(false); },
+      () => setGpsLoading(false)
+    );
+  };
+
+  const handleBooking = async () => {
+    if (!selectedTime || !direccion) return;
+    setIsBooking(true);
+    
+    const id = `${selectedDate}_${selectedTime.replace(':','')}_${userPhone.slice(-4)}`;
+    const maps = gpsCoords ? `https://www.google.com/maps?q=${gpsCoords.lat},${gpsCoords.lng}` : 'N/A';
+
+    const data = {
+      id, phone: userPhone, date: selectedDate, time: selectedTime,
+      service: selectedService.name, vehicle: selectedVehicle, colonia: selectedColonia,
+      direccion, gps: maps, total: priceCalc.total, promo: priceCalc.promo,
+      referral: referralCode || 'N/A', timestamp: new Date().toISOString()
+    };
+
+    try {
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'appointments', id), data);
+      if (SCRIPT_URL) {
+        await fetch(SCRIPT_URL, {
+          method: 'POST',
+          mode: 'no-cors',
+          body: JSON.stringify({ ...data, usedBono: hasReferralBono })
+        });
+      }
+      
+      setBookingSuccess(true);
+      const whatsapp = "521234567890"; 
+      const msg = `*LAVADO EXPRESS - RESERVA*\n` +
+        `👤 Cliente: ${userPhone}\n` +
+        `🎁 Promo: ${priceCalc.promo}\n` +
+        `${referralCode.length === 10 ? `🤝 Referido por: ${referralCode}\n` : ''}` +
+        `--------------------------\n` +
+        `🚗 Carro: ${selectedVehicle.toUpperCase()}\n` +
+        `✨ Servicio: ${selectedService.name}\n` +
+        `📅 Fecha: ${selectedDate}\n` +
+        `⏰ Hora: ${selectedTime}\n` +
+        `📍 Zona: ${selectedColonia}\n` +
+        `🏠 Dir: ${direccion}\n` +
+        `🗺️ GPS: ${maps}\n` +
+        `--------------------------\n` +
+        `💰 TOTAL: $${priceCalc.total} MXN`;
+
+      window.open(`https://wa.me/${whatsapp}?text=${encodeURIComponent(msg)}`, '_blank');
+      setTimeout(() => { setBookingSuccess(false); setSelectedTime(""); }, 3000);
+    } catch (e) { console.error(e); } finally { setIsBooking(false); }
+  };
+
+  if (!isLoggedIn) {
+    return (
+      <div className="min-h-screen bg-[#0f0a08] flex items-center justify-center p-6 font-sans">
+        <Card className="w-full max-w-sm p-8 text-center" gradient>
+          <div className="bg-amber-600/10 p-4 rounded-full border border-amber-600/30 w-fit mx-auto mb-6">
+            <Car className="text-amber-500 w-8 h-8" />
+          </div>
+          <h1 className="text-xl font-bold uppercase tracking-widest mb-2 text-white">Lavado Express</h1>
+          <p className="text-[10px] text-white/40 uppercase mb-8">Gestión de citas y fidelidad</p>
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div className="relative">
+              <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-white/30" />
+              <input 
+                type="tel" placeholder="Tu teléfono" required value={userPhone}
+                onChange={(e) => setUserPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                className="w-full bg-black/40 border border-white/10 rounded-xl py-4 pl-12 text-center text-lg text-white outline-none focus:border-amber-600/50"
+              />
+            </div>
+            <Button type="submit" className="w-full py-4" disabled={userPhone.length !== 10}>Entrar</Button>
+          </form>
+        </Card>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#0f0a08] text-white font-sans selection:bg-amber-600/30 pb-20">
+      
+      <nav className="fixed top-0 w-full z-50 bg-[#0f0a08]/90 backdrop-blur-md border-b border-white/5 py-4 px-6 flex justify-between items-center">
+        <div className="flex items-center gap-2">
+          <Car className="text-amber-500 w-5 h-5" />
+          <span className="text-sm font-bold tracking-widest uppercase italic">Lavado <span className="text-amber-500 underline underline-offset-4">Express</span></span>
+        </div>
+        <button onClick={handleLogout} className="text-[10px] text-white/30 uppercase font-bold hover:text-red-400">
+           {userPhone} (Salir)
+        </button>
+      </nav>
+
+      <main className="max-w-6xl mx-auto px-4 pt-24 space-y-6">
+        
+        <div className="flex gap-2 p-1 bg-white/5 rounded-xl w-fit mx-auto">
+          <button onClick={() => setActiveTab('book')} className={`px-6 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${activeTab === 'book' ? 'bg-amber-600 text-white shadow-lg' : 'text-white/40'}`}>Reservar</button>
+          <button onClick={() => setActiveTab('history')} className={`px-6 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${activeTab === 'history' ? 'bg-amber-600 text-white shadow-lg' : 'text-white/40'}`}>Historial</button>
+        </div>
+
+        {activeTab === 'book' ? (
+          <div className="grid lg:grid-cols-12 gap-8">
+            <div className="lg:col-span-7 space-y-6">
+              <Card className="p-6" gradient>
+                <div className="flex justify-between items-center mb-6">
+                  <h3 className="text-[10px] font-bold tracking-widest text-amber-500 uppercase flex items-center gap-2"><Star className="w-4 h-4 fill-amber-500" /> Mi Progreso</h3>
+                  <span className="text-[10px] font-bold text-white/30">{stamps % FREE_WASH_EVERY} / {FREE_WASH_EVERY}</span>
+                </div>
+                <div className="flex gap-1.5 h-1.5 bg-white/5 rounded-full overflow-hidden mb-4">
+                  <div className="bg-amber-500 transition-all duration-1000" style={{ width: `${(stamps % FREE_WASH_EVERY) * 10}%` }} />
+                </div>
+                <div className="grid grid-cols-10 gap-1.5">
+                  {[...Array(FREE_WASH_EVERY)].map((_, i) => (
+                    <div key={i} className={`aspect-square rounded-full border flex items-center justify-center ${i < (stamps % FREE_WASH_EVERY) ? 'bg-amber-500 border-amber-500 shadow-lg shadow-amber-500/20' : 'border-white/10'}`}>
+                      {i < (stamps % FREE_WASH_EVERY) && <CheckCircle2 className="w-3 h-3 text-white" />}
+                    </div>
+                  ))}
+                </div>
+              </Card>
+
+              <Card className="p-6 bg-gradient-to-r from-amber-600/10 to-transparent border-amber-600/20">
+                <div className="flex items-start gap-4">
+                  <div className="bg-amber-600 p-2 rounded-lg text-white"><Gift className="w-5 h-5" /></div>
+                  <div className="flex-1 space-y-2">
+                    <h3 className="text-[10px] font-bold tracking-widest text-amber-500 uppercase">¿Vienes recomendado?</h3>
+                    <p className="text-[10px] text-white/40 uppercase tracking-tight">Ingresa el teléfono de quien te invitó para un **15% de descuento**.</p>
+                    <div className="relative mt-2">
+                      <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/20" />
+                      <input 
+                        type="text" placeholder="Teléfono del referidor" value={referralCode}
+                        onChange={(e) => setReferralCode(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                        className="w-full bg-black/40 border border-white/10 p-3 pl-10 rounded-xl text-xs text-white outline-none focus:border-amber-600/50"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </Card>
+
+              <Card className="p-6 space-y-4">
+                <h3 className="text-[10px] font-bold tracking-widest text-white/40 uppercase flex items-center gap-2"><MapPin className="w-4 h-4" /> 1. Ubicación</h3>
+                <div className="grid md:grid-cols-2 gap-3">
+                  <select value={selectedColonia} onChange={(e) => setSelectedColonia(e.target.value)} className="bg-[#0f0a08] border border-white/10 p-4 rounded-xl text-sm text-white outline-none focus:border-amber-600/50">
+                    {COLONIAS.map(c => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                  <Button variant="secondary" onClick={getLocation} isLoading={gpsLoading} icon={Navigation}>{gpsCoords ? 'GPS Listo' : 'Compartir GPS'}</Button>
+                </div>
+                <textarea placeholder="Calle, número y referencias..." value={direccion} onChange={(e) => setDireccion(e.target.value)} className="w-full bg-[#0f0a08] border border-white/10 p-4 rounded-xl text-sm text-white outline-none focus:border-amber-600/50 resize-none" rows="2" />
+              </Card>
+
+              <section className="space-y-4">
+                <div className="flex gap-2">
+                  {['sedan', 'suv'].map(v => (
+                    <button key={v} onClick={() => setSelectedVehicle(v)} className={`flex-1 py-4 border rounded-xl text-[10px] font-bold uppercase transition-all ${selectedVehicle === v ? 'bg-amber-600 border-amber-600 text-white shadow-lg shadow-amber-600/20' : 'border-white/5 bg-[#140e0b] text-white/30'}`}>
+                      {v === 'sedan' ? 'Sedán' : 'SUV / Pickup'}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid sm:grid-cols-2 gap-3 pb-10">
+                  {SERVICES.map(s => (
+                    <button key={s.id} onClick={() => setSelectedService(s)} className={`p-5 border rounded-xl text-left transition-all ${selectedService.id === s.id ? 'border-amber-600 bg-amber-600/5' : 'border-white/5 bg-[#140e0b]'}`}>
+                      <div className="flex justify-between items-center mb-1">
+                        <span className="text-[10px] font-bold uppercase tracking-tight">{s.name}</span>
+                        <span className="text-[10px] text-amber-500 font-bold">$ {s.prices[selectedVehicle]}</span>
+                      </div>
+                      <p className="text-[10px] text-white/30 italic">{s.desc}</p>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            </div>
+
+            <div className="lg:col-span-5">
+              <Card className="p-6 sticky top-24 space-y-6" gradient>
+                <div className="space-y-4">
+                  <h3 className="text-[10px] font-bold tracking-widest text-amber-500 uppercase flex items-center gap-2"><CalendarIcon className="w-4 h-4" /> 2. Agenda</h3>
+                  <input type="date" min={new Date().toISOString().split('T')[0]} value={selectedDate} onChange={(e) => setSelectedDate(e.target.value)} className="w-full bg-[#0f0a08] border border-white/10 p-4 rounded-xl text-sm text-white outline-none focus:border-amber-600/50" />
+                  <div className="grid grid-cols-3 gap-2">
+                    {HORARIOS.map(time => {
+                      const status = checkAvailability(time);
+                      const suggested = isNearby(time);
+                      return (
+                        <button key={time} disabled={!!status} onClick={() => setSelectedTime(time)} className={`py-3 border rounded-lg text-[10px] font-bold uppercase transition-all relative ${status ? 'opacity-10' : selectedTime === time ? 'bg-amber-600 border-amber-600 text-white' : suggested ? 'border-amber-500/50 bg-amber-500/5 text-amber-500' : 'border-white/5 bg-[#0f0a08]'}`}>
+                          {time} {suggested && !status && <Zap className="w-2.5 h-2.5 absolute top-1 right-1 fill-amber-500" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-4 pt-6 border-t border-white/10">
+                  <div className="flex justify-between items-center text-[10px] text-white/40 uppercase font-bold"><span>Precio base</span><span>$ {priceCalc.base}</span></div>
+                  {priceCalc.discount > 0 && <div className="flex justify-between items-center text-[10px] text-green-500 font-bold"><span className="uppercase tracking-widest">{priceCalc.promo}</span><span>-$ {priceCalc.discount}</span></div>}
+                  <div className="flex justify-between items-end pt-2"><span className="text-[10px] uppercase font-bold text-white/60">Total</span><span className="text-4xl font-bold tracking-tighter italic text-amber-500">$ {priceCalc.total}</span></div>
+                  <Button className="w-full py-5" disabled={!selectedTime || !direccion || isBooking} isLoading={isBooking} onClick={handleBooking}>
+                    {bookingSuccess ? '¡Confirmado!' : 'Agendar Lavado'}
+                  </Button>
+                </div>
+              </Card>
+            </div>
+          </div>
+        ) : (
+          <div className="max-w-2xl mx-auto space-y-4">
+            {appointments.filter(a => a.phone === userPhone).length === 0 ? (
+              <div className="py-20 text-center opacity-30"><History className="w-12 h-12 mx-auto mb-4 text-white" /><p className="text-[10px] font-bold uppercase tracking-widest text-white">Sin servicios registrados</p></div>
+            ) : (
+              appointments.filter(a => a.phone === userPhone).sort((a,b) => b.date.localeCompare(a.date)).map((app, i) => (
+                <Card key={i} className="p-4 flex justify-between items-center">
+                  <div><p className="text-[10px] font-bold uppercase text-amber-500 mb-1">{app.service}</p><p className="text-sm font-medium text-white">{app.date} @ {app.time}</p></div>
+                  <div className="text-right"><p className="text-xs font-bold text-white">$ {app.total}</p><p className="text-[9px] text-white/30 uppercase">{app.vehicle}</p></div>
+                </Card>
+              ))
+            )}
+          </div>
+        )}
+      </main>
+
+      <footer className="mt-20 py-10 px-6 border-t border-white/5 text-center">
+        <p className="text-[8px] text-white/10 uppercase tracking-[0.5em] leading-loose max-w-lg mx-auto">
+          San Pedro • Monterrey • Apodaca • Escobedo • Guadalupe <br/>
+          Empezando con valores, creciendo con calidad. Hecho por Jesús.
+        </p>
+      </footer>
+    </div>
+  );
+}
